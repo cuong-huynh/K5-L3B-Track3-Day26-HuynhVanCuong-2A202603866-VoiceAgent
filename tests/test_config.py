@@ -74,3 +74,23 @@ def test_summary_never_leaks_api_key(base_env):
     rendered = repr(cfg) + str(cfg.summary())
     assert base_env["OPENAI_API_KEY"] not in rendered
     assert mask_secret("sk-replace_me") == "<chưa đặt>"
+
+
+def test_gemini_live_mode_only_needs_gemini_key(base_env):
+    env = {
+        **base_env,
+        "OPENAI_API_KEY": "sk-replace_me",
+        "PIPELINE_MODE": "gemini_live",
+        "GEMINI_API_KEY": "fake-gemini-key-1234567890",
+    }
+    cfg = load_config(env)
+    cfg.validate()
+    assert cfg.required_providers() == {"gemini"}
+    assert "gemini_live" in cfg.summary()
+    assert "fake-gemini-key-1234567890" not in str(cfg.summary())
+
+
+def test_gemini_live_mode_rejects_missing_gemini_key(base_env):
+    env = {**base_env, "PIPELINE_MODE": "gemini_live", "GEMINI_API_KEY": ""}
+    with pytest.raises(ConfigError, match="GEMINI_API_KEY"):
+        load_config(env).validate()

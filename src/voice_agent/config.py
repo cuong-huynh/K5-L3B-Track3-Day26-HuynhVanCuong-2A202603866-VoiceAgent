@@ -12,6 +12,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
+PIPELINE_MODES = ("cascade", "gemini_live")
 LLM_PROVIDERS = ("openai", "anthropic")
 STT_PROVIDERS = ("openai", "deepgram")
 TTS_PROVIDERS = ("openai", "cartesia")
@@ -19,6 +20,7 @@ TTS_PROVIDERS = ("openai", "cartesia")
 # Provider -> biến môi trường chứa API key.
 API_KEY_ENV = {
     "openai": "OPENAI_API_KEY",
+    "gemini": "GEMINI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "deepgram": "DEEPGRAM_API_KEY",
     "cartesia": "CARTESIA_API_KEY",
@@ -51,6 +53,10 @@ class AgentConfig:
     kb_top_k: int = 3
     kb_min_score: float = 0.2
 
+    pipeline_mode: str = "cascade"
+    gemini_live_model: str = "models/gemini-3.8-live"
+    gemini_live_voice: str = "Aoede"
+
     llm_provider: str = "openai"
     llm_model: str = ""
     llm_base_url: str = ""
@@ -80,6 +86,8 @@ class AgentConfig:
         return explicit or DEFAULT_MODELS.get((kind, provider), "")
 
     def required_providers(self) -> set[str]:
+        if self.pipeline_mode == "gemini_live":
+            return {"gemini"}
         return {self.llm_provider, self.stt_provider, self.tts_provider}
 
     def api_key(self, provider: str) -> str:
@@ -88,12 +96,16 @@ class AgentConfig:
     def validate(self) -> None:
         """Ném ConfigError nếu cấu hình sai. Gom hết lỗi vào một thông báo."""
         errors: list[str] = []
-        _check_choice(errors, "LLM_PROVIDER", self.llm_provider, LLM_PROVIDERS)
-        _check_choice(errors, "STT_PROVIDER", self.stt_provider, STT_PROVIDERS)
-        _check_choice(errors, "TTS_PROVIDER", self.tts_provider, TTS_PROVIDERS)
+        _check_choice(errors, "PIPELINE_MODE", self.pipeline_mode, PIPELINE_MODES)
+        if self.pipeline_mode == "cascade":
+            _check_choice(errors, "LLM_PROVIDER", self.llm_provider, LLM_PROVIDERS)
+            _check_choice(errors, "STT_PROVIDER", self.stt_provider, STT_PROVIDERS)
+            _check_choice(errors, "TTS_PROVIDER", self.tts_provider, TTS_PROVIDERS)
+            _check_range(errors, "TTS_SPEED", self.tts_speed, 0.25, 1.5)
+        elif not self.gemini_live_model.strip():
+            errors.append("GEMINI_LIVE_MODEL không được để trống khi dùng gemini_live")
         _check_range(errors, "LLM_TEMPERATURE", self.llm_temperature, 0.0, 2.0)
         _check_range(errors, "LLM_MAX_TOKENS", self.llm_max_tokens, 16, 4096)
-        _check_range(errors, "TTS_SPEED", self.tts_speed, 0.25, 1.5)
         _check_range(errors, "VAD_STOP_SECS", self.vad_stop_secs, 0.1, 3.0)
         _check_range(errors, "VAD_CONFIDENCE", self.vad_confidence, 0.0, 1.0)
         _check_range(errors, "KB_TOP_K", self.kb_top_k, 1, 20)
@@ -103,7 +115,11 @@ class AgentConfig:
             errors.append("AGENT_NAME không được để trống")
         if not self.knowledge_path.is_file():
             errors.append(f"KNOWLEDGE_PATH không tồn tại: {self.knowledge_path}")
-        if self.tts_provider == "cartesia" and not _looks_like_uuid(self.tts_voice):
+        if (
+            self.pipeline_mode == "cascade"
+            and self.tts_provider == "cartesia"
+            and not _looks_like_uuid(self.tts_voice)
+        ):
             errors.append("TTS_VOICE với cartesia phải là voice id dạng UUID")
 
         for provider in sorted(self.required_providers()):
@@ -116,22 +132,33 @@ class AgentConfig:
 
     def summary(self) -> dict[str, str]:
         """Bảng tóm tắt để in ra màn hình — key đã được che."""
-        return {
+        base: dict[str, str] = {
             "agent": f"{self.agent_name} ({self.language})",
+            "mode": self.pipeline_mode,
             "knowledge": str(self.knowledge_path),
-            "llm": f"{self.llm_provider}:{self.model_for('llm') or 'default'}"
-            + (f" @ {self.llm_base_url}" if self.llm_base_url else ""),
-            "llm params": f"temperature={self.llm_temperature}, max_tokens={self.llm_max_tokens}",
-            "stt": f"{self.stt_provider}:{self.model_for('stt') or 'default'}",
-            "tts": f"{self.tts_provider}:{self.model_for('tts') or 'default'} "
-            f"voice={self.tts_voice} speed={self.tts_speed}",
-            "vad": f"stop_secs={self.vad_stop_secs}, confidence={self.vad_confidence}",
-            "interruptions": str(self.allow_interruptions),
-            **{
-                API_KEY_ENV[p]: mask_secret(self.api_key(p))
-                for p in sorted(self.required_providers())
-            },
         }
+        if self.pipeline_mode == "gemini_live":
+            base["gemini_live"] = f"{self.gemini_live_model} voice={self.gemini_live_voice}"
+            base["llm params"] = (
+                f"temperature={self.llm_temperature}, max_tokens={self.llm_max_tokens}"
+            )
+        else:
+            base["llm"] = f"{self.llm_provider}:{self.model_for('llm') or 'default'}" + (
+                f" @ {self.llm_base_url}" if self.llm_base_url else ""
+            )
+            base["llm params"] = (
+                f"temperature={self.llm_temperature}, max_tokens={self.llm_max_tokens}"
+            )
+            base["stt"] = f"{self.stt_provider}:{self.model_for('stt') or 'default'}"
+            base["tts"] = (
+                f"{self.tts_provider}:{self.model_for('tts') or 'default'} "
+                f"voice={self.tts_voice} speed={self.tts_speed}"
+            )
+        base["vad"] = f"stop_secs={self.vad_stop_secs}, confidence={self.vad_confidence}"
+        base["interruptions"] = str(self.allow_interruptions)
+        for p in sorted(self.required_providers()):
+            base[API_KEY_ENV[p]] = mask_secret(self.api_key(p))
+        return base
 
 
 # ---------------------------------------------------------------------- loading
@@ -159,6 +186,10 @@ def load_config(env: Mapping[str, str] | None = None) -> AgentConfig:
         knowledge_path=knowledge,
         kb_top_k=_parse(errors, "KB_TOP_K", get("KB_TOP_K", "3"), int),
         kb_min_score=_parse(errors, "KB_MIN_SCORE", get("KB_MIN_SCORE", "0.2"), float),
+        pipeline_mode=get("PIPELINE_MODE", "cascade").lower() or "cascade",
+        gemini_live_model=get("GEMINI_LIVE_MODEL", "models/gemini-3.8-live")
+        or "models/gemini-3.8-live",
+        gemini_live_voice=get("GEMINI_LIVE_VOICE", "Aoede") or "Aoede",
         llm_provider=get("LLM_PROVIDER", "openai").lower() or "openai",
         llm_model=get("LLM_MODEL"),
         llm_base_url=get("LLM_BASE_URL"),

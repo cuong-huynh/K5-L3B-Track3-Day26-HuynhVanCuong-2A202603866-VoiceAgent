@@ -31,8 +31,9 @@ from pipecat.workers.runner import WorkerRunner
 
 from .config import AgentConfig, load_config
 from .knowledge import KnowledgeBase
+from .latency import make_latency_observer
 from .prompts import build_system_prompt
-from .services import build_llm, build_stt, build_tts, build_vad
+from .services import build_gemini_live, build_llm, build_stt, build_tts, build_vad
 from .tools import SEARCH_KNOWLEDGE, knowledge_tool_schema, make_knowledge_handler
 from .transcript import TranscriptLogger
 
@@ -43,12 +44,22 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments, cfg: A
     kb = KnowledgeBase.from_file(cfg.knowledge_path)
     logger.info("Session {} | KB {} mục | {}", session_id, len(kb), cfg.summary())
 
-    stt = build_stt(cfg)
-    llm = build_llm(cfg, build_system_prompt(cfg))
-    tts = build_tts(cfg)
-    llm.register_function(SEARCH_KNOWLEDGE, make_knowledge_handler(kb, cfg))
-
-    context = LLMContext(tools=ToolsSchema(standard_tools=[knowledge_tool_schema()]))
+    tools = ToolsSchema(standard_tools=[knowledge_tool_schema()])
+    system_prompt = build_system_prompt(cfg)
+    if cfg.pipeline_mode == "gemini_live":
+        llm = build_gemini_live(cfg, system_prompt, tools=tools)
+        handler = make_knowledge_handler(kb, cfg)
+        llm.register_function(SEARCH_KNOWLEDGE, handler)
+        # Gemini Live đôi khi thêm tiền tố namespace (vd: google:search_knowledge).
+        llm.register_function(f"google:{SEARCH_KNOWLEDGE}", handler)
+        llm.register_function(f"default_api:{SEARCH_KNOWLEDGE}", handler)
+        context = LLMContext()
+    else:
+        stt = build_stt(cfg)
+        llm = build_llm(cfg, system_prompt)
+        tts = build_tts(cfg)
+        llm.register_function(SEARCH_KNOWLEDGE, make_knowledge_handler(kb, cfg))
+        context = LLMContext(tools=tools)
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
@@ -58,8 +69,16 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments, cfg: A
         ),
     )
 
-    pipeline = Pipeline(
-        [
+    if cfg.pipeline_mode == "gemini_live":
+        processors = [
+            transport.input(),
+            user_aggregator,
+            llm,
+            transport.output(),
+            assistant_aggregator,
+        ]
+    else:
+        processors = [
             transport.input(),
             stt,
             user_aggregator,
@@ -68,12 +87,17 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments, cfg: A
             transport.output(),
             assistant_aggregator,
         ]
-    )
+    pipeline = Pipeline(processors)
 
     worker = PipelineWorker(
         pipeline,
         # enable_metrics: log TTFB/processing time của STT, LLM, TTS -> dùng cho bảng latency.
         params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        observers=[
+            make_latency_observer(
+                transcript, record_user_transcription=cfg.pipeline_mode == "gemini_live"
+            )
+        ],
     )
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
     await runner.add_workers(worker)
@@ -88,7 +112,15 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments, cfg: A
 
     @worker.rtvi.event_handler("on_client_ready")
     async def on_client_ready(rtvi):
-        if cfg.greeting:
+        if cfg.pipeline_mode == "gemini_live":
+            prompt = (
+                f"Hãy chào khách hàng ngắn gọn đúng nội dung sau: {cfg.greeting}"
+                if cfg.greeting
+                else "Hãy chào và giới thiệu bản thân trong một câu."
+            )
+            context.add_message({"role": "user", "content": prompt})
+            await worker.queue_frames([LLMRunFrame()])
+        elif cfg.greeting:
             context.add_message({"role": "assistant", "content": cfg.greeting})
             transcript.write("assistant", cfg.greeting, greeting=True)
             await worker.queue_frames([TTSSpeakFrame(cfg.greeting)])

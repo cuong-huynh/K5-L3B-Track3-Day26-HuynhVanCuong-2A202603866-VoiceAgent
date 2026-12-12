@@ -1,16 +1,19 @@
-"""CLI: voice-agent {check, ask, eval, run, submission-check}."""
+"""CLI: voice-agent {check, ask, eval, run, latency, submission-check}."""
 
 from __future__ import annotations
 
 import argparse
+import glob
 import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 from .config import PROJECT_ROOT, ConfigError, load_config
 from .evaluation import accuracy, load_cases, run_eval
 from .knowledge import KnowledgeBase
+from .latency import compute_latency_stats, extract_latencies
 from .tools import search_knowledge
 
 EVAL_PATH = PROJECT_ROOT / "eval" / "questions.json"
@@ -66,6 +69,10 @@ def ping_provider(cfg, provider: str) -> tuple[bool, str]:
             )
             + "/models",
             {"Authorization": f"Bearer {key}"},
+        ),
+        "gemini": (
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            {"x-goog-api-key": key},
         ),
         "anthropic": (
             "https://api.anthropic.com/v1/models",
@@ -189,6 +196,49 @@ def submission_checks() -> list[tuple[str, bool, str]]:
     return checks
 
 
+def _expand_paths(raw_paths: list[str]) -> list[Path]:
+    """Mở rộng wildcard trên cả Windows PowerShell/CMD lẫn bash."""
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+    for raw in raw_paths:
+        matches = sorted(glob.glob(raw)) if any(ch in raw for ch in "*?[") else [raw]
+        for match in matches:
+            path = Path(match)
+            if path.is_file() and path not in seen:
+                seen.add(path)
+                resolved.append(path)
+    return resolved
+
+
+def cmd_latency(args: argparse.Namespace) -> int:
+    paths = _expand_paths(args.paths)
+    if not paths:
+        print("✗ Không tìm thấy file transcript nào khớp đường dẫn.")
+        return 1
+    all_values: list[float] = []
+    for path in paths:
+        values = extract_latencies(path)
+        all_values.extend(values)
+        stats = compute_latency_stats(values)
+        if stats is None:
+            print(f"- {path}: chưa có bản ghi latency")
+        else:
+            print(
+                f"- {path}: n={stats.count} | mean={stats.mean:.3f}s | p50={stats.p50:.3f}s "
+                f"| p90={stats.p90:.3f}s | min={stats.min:.3f}s | max={stats.max:.3f}s"
+            )
+    overall = compute_latency_stats(all_values)
+    if overall is None:
+        print("\n✗ Không có lượt đo latency nào trong các file đã chọn.")
+        return 1
+    print(
+        f"\nTổng hợp ({overall.count} lượt): mean={overall.mean:.3f}s | "
+        f"p50={overall.p50:.3f}s | p90={overall.p90:.3f}s | "
+        f"min={overall.min:.3f}s | max={overall.max:.3f}s"
+    )
+    return 0
+
+
 def cmd_submission_check(args: argparse.Namespace) -> int:
     checks = submission_checks()
     for name, ok, detail in checks:
@@ -218,6 +268,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--host", default="localhost")
     run.add_argument("--port", type=int, default=7860)
     run.set_defaults(func=cmd_run)
+
+    lat = sub.add_parser("latency", help="Tính latency trung bình và p90 từ transcript JSONL")
+    lat.add_argument("paths", nargs="+", help="Đường dẫn/glob tới file logs/transcript-*.jsonl")
+    lat.set_defaults(func=cmd_latency)
 
     sub.add_parser("submission-check", help="Checklist trước khi nộp bài").set_defaults(
         func=cmd_submission_check
